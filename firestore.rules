@@ -1,0 +1,259 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==========================================
+    // Role-Based Access Control (RBAC) Helpers
+    // ==========================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isUser(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasCustomClaim(role) {
+      return isAuthenticated() && 
+        request.auth.token != null && 
+        ('role' in request.auth.token) && 
+        request.auth.token.role == role;
+    }
+
+    function hasRole(role) {
+      return isAuthenticated() && 
+        userDocExists() && 
+        ('role' in getUserData()) && 
+        getUserData().role == role;
+    }
+
+    function isCoordinator() {
+      return isAuthenticated() && (
+        hasCustomClaim('coordinator') || hasRole('coordinator')
+      );
+    }
+
+    function isShelterManager() {
+      return isCoordinator() || (
+        isAuthenticated() && (
+          hasCustomClaim('shelter_manager') || hasRole('shelter_manager')
+        )
+      );
+    }
+
+    function isVolunteer() {
+      return isAuthenticated();
+    }
+
+    function getUserShelterId() {
+      return userDocExists() && ('shelterId' in getUserData()) ? getUserData().shelterId : null;
+    }
+
+    function managesShelter(shelterId) {
+      return isCoordinator() || (isShelterManager() && getUserShelterId() == shelterId);
+    }
+
+    function isStrictPositiveFinite(val) {
+      return val is number && val > 0 && val < 1000000000;
+    }
+
+    function isNonNegativeFinite(val) {
+      return val is number && val >= 0 && val < 1000000000;
+    }
+
+    // ==========================================
+    // 1. Users Collection
+    // ==========================================
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+
+      // Create:
+      // - Coordinator can create any user account with any role.
+      // - Standard users can only register their own profile as 'volunteer'.
+      // - Users can NEVER assign themselves 'coordinator' or 'shelter_manager'.
+      // - Users can NEVER assign themselves a shelterId upon creation.
+      allow create: if isCoordinator() || (
+        isUser(userId) &&
+        request.resource.data.get('role', 'volunteer') == 'volunteer' &&
+        (!('shelterId' in request.resource.data) || request.resource.data.shelterId == null) &&
+        request.resource.data.keys().hasOnly(['id', 'email', 'displayName', 'role', 'shelterId', 'createdAt', 'updatedAt', 'isDemo'])
+      );
+
+      // Update:
+      // - Coordinator can update any user profile, including role and shelter assignment.
+      // - Users CANNOT change their own role (prevents escalation to coordinator or shelter_manager).
+      // - Users CANNOT change their own assigned shelter.
+      // - Users can only edit permitted personal profile fields.
+      allow update: if isCoordinator() || (
+        isUser(userId) &&
+        request.resource.data.get('role', 'volunteer') == resource.data.get('role', 'volunteer') &&
+        request.resource.data.get('shelterId', null) == resource.data.get('shelterId', null) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+      );
+
+      // Delete: Strictly coordinator only
+      allow delete: if isCoordinator();
+    }
+
+    // ==========================================
+    // 2. Shelters Collection
+    // ==========================================
+    match /shelters/{shelterId} {
+      allow read: if isAuthenticated();
+      // Only regional coordinators can register, update, or decommission shelters
+      allow create, update, delete: if isCoordinator();
+    }
+
+    // ==========================================
+    // 3. Relief Reports Collection
+    // ==========================================
+    match /reports/{reportId} {
+      allow read: if isAuthenticated();
+
+      // Creation: Any authenticated volunteer can create valid field reports
+      allow create: if isVolunteer() &&
+        isStrictPositiveFinite(request.resource.data.quantity) &&
+        request.resource.data.item is string &&
+        request.resource.data.item.size() > 0 &&
+        request.resource.data.category in ['food', 'water', 'medical', 'shelter', 'sanitation', 'power', 'logistics'] &&
+        request.resource.data.urgency in ['critical', 'high', 'medium', 'low'] &&
+        request.resource.data.status in ['draft', 'pending_sync', 'synced', 'validated'];
+
+      // Updates:
+      // - Coordinator can edit/triage any report (must maintain valid positive finite quantity)
+      // - Shelter Manager can triage report status for operational routing
+      // - Original reporter can update their own draft/pending report
+      allow update: if isStrictPositiveFinite(request.resource.data.quantity) && (
+        isCoordinator() || (
+          isShelterManager() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'urgency', 'notes', 'lastModified']) &&
+          request.resource.data.status in ['validated', 'triaged', 'allocated', 'resolved']
+        ) || (
+          isUser(resource.data.get('reporterId', '')) &&
+          resource.data.status in ['draft', 'pending_sync'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['item', 'category', 'quantity', 'unit', 'urgency', 'peopleAffected', 'description', 'lastModified'])
+        )
+      );
+
+      allow delete: if isCoordinator();
+    }
+
+    // ==========================================
+    // 4. Inventory Collection
+    // ==========================================
+    match /inventory/{inventoryId} {
+      allow read: if isAuthenticated();
+
+      // Creation: Only shelter manager for their assigned shelter, or coordinator
+      // Enforces non-negative finite quantities for all write roles
+      allow create: if (
+        isCoordinator() || (
+          isShelterManager() &&
+          managesShelter(request.resource.data.shelterId)
+        )
+      ) &&
+      isNonNegativeFinite(request.resource.data.availableQuantity) &&
+      isNonNegativeFinite(request.resource.data.totalQuantity) &&
+      (!('allocatedQuantity' in request.resource.data) || isNonNegativeFinite(request.resource.data.allocatedQuantity)) &&
+      (!('reservedQuantity' in request.resource.data) || isNonNegativeFinite(request.resource.data.reservedQuantity));
+
+      // Modification:
+      // - Coordinator can update any inventory
+      // - Shelter managers can ONLY modify inventory at their assigned shelter
+      // - Shelter managers CANNOT change shelterId or item identity
+      // - Quantities must remain non-negative finite numbers (< 1,000,000,000) for all write roles
+      allow update: if (
+        isCoordinator() || (
+          isShelterManager() &&
+          managesShelter(resource.data.shelterId) &&
+          request.resource.data.shelterId == resource.data.shelterId &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'availableQuantity', 
+            'allocatedQuantity', 
+            'reservedQuantity', 
+            'totalQuantity', 
+            'lastUpdated', 
+            'version'
+          ])
+        )
+      ) &&
+      (!('availableQuantity' in request.resource.data) || isNonNegativeFinite(request.resource.data.availableQuantity)) &&
+      (!('totalQuantity' in request.resource.data) || isNonNegativeFinite(request.resource.data.totalQuantity)) &&
+      (!('allocatedQuantity' in request.resource.data) || isNonNegativeFinite(request.resource.data.allocatedQuantity)) &&
+      (!('reservedQuantity' in request.resource.data) || isNonNegativeFinite(request.resource.data.reservedQuantity));
+
+      allow delete: if isCoordinator();
+    }
+
+    // ==========================================
+    // 5. Allocations Collection
+    // ==========================================
+    match /allocations/{allocationId} {
+      allow read: if isAuthenticated();
+
+      // Proposal: Any authenticated user can propose an allocation recommendation
+      allow create: if isVolunteer() &&
+        request.resource.data.status == 'proposed' &&
+        isStrictPositiveFinite(request.resource.data.quantity) &&
+        request.resource.data.sourceShelterId is string &&
+        request.resource.data.targetShelterId is string &&
+        request.resource.data.sourceShelterId != request.resource.data.targetShelterId;
+
+      // Status Transitions & Permitted Updates:
+      // - Core allocation properties (item, quantity, unit, shelters) CANNOT be altered during transition
+      // - ONLY Coordinator can approve or reject
+      // - Source shelter manager or coordinator can dispatch once approved
+      // - Target shelter manager or coordinator can mark received once dispatched
+      allow update: if 
+        request.resource.data.item == resource.data.item &&
+        request.resource.data.quantity == resource.data.quantity &&
+        request.resource.data.unit == resource.data.unit &&
+        request.resource.data.sourceShelterId == resource.data.sourceShelterId &&
+        request.resource.data.targetShelterId == resource.data.targetShelterId && (
+          // Coordinator-only Approval or Rejection from 'proposed'
+          (isCoordinator() && resource.data.status == 'proposed' && request.resource.data.status in ['approved', 'rejected']) ||
+          // Coordinator-only cancellation
+          (isCoordinator() && request.resource.data.status == 'cancelled') ||
+          // Dispatch by Source Shelter Manager or Coordinator from 'approved'
+          (resource.data.status == 'approved' && request.resource.data.status == 'dispatched' && managesShelter(resource.data.sourceShelterId)) ||
+          // Receipt confirmation by Target Shelter Manager or Coordinator from 'dispatched'
+          (resource.data.status == 'dispatched' && request.resource.data.status == 'received' && managesShelter(resource.data.targetShelterId))
+        );
+
+      allow delete: if isCoordinator();
+    }
+
+    // ==========================================
+    // 6. Audit Events Collection (Append-Only)
+    // ==========================================
+    match /audit_events/{eventId} {
+      // Only regional coordinators can list/query the global audit collection
+      allow list: if isCoordinator();
+
+      // Coordinators can read any audit event; authenticated authors can only read their own event
+      allow get: if isCoordinator() ||
+        (isAuthenticated() &&
+         resource.data.actorId == request.auth.uid);
+
+      // Authenticated users can append audit logs matching their own auth uid
+      allow create: if isAuthenticated() &&
+        request.resource.data.actorId == request.auth.uid &&
+        request.resource.data.action is string &&
+        request.resource.data.targetType is string &&
+        request.resource.data.targetId is string &&
+        request.resource.data.timestamp is string;
+
+      // STRICTLY IMMUTABLE: No updates or deletions by anyone (including coordinator)
+      allow update, delete: if false;
+    }
+  }
+}
